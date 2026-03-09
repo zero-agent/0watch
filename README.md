@@ -17,7 +17,10 @@ On-chain AI agent wallet monitoring and risk alerting.
 npm install
 npm run api      # Start the API server on port 3001
 npm run indexer  # Start the block indexer
+npm run build:site
 ```
+
+The static dashboard build writes [`dist/watch/index.html`](dist/watch/index.html). Open it in a browser and point it at a running API instance if needed.
 
 ## API
 
@@ -35,6 +38,7 @@ npm run indexer  # Start the block indexer
 ```bash
 npm test         # Run tests
 npm run build    # Compile TypeScript
+npm run build:site # Build the standalone dashboard route
 npm run dev      # Watch mode API server
 npm run lint     # Lint
 npm run typecheck # Type check

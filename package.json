@@ -6,6 +6,7 @@
   "main": "dist/indexer/index.js",
   "scripts": {
     "build": "tsc",
+    "build:site": "tsx src/build-site.ts",
     "dev": "tsx watch src/api/index.ts",
     "start": "node dist/api/index.js",
     "test": "node --experimental-vm-modules node_modules/.bin/jest",

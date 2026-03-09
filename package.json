@@ -15,7 +15,7 @@
     "format": "prettier --write 'src/**/*.ts' 'tests/**/*.ts'",
     "format:check": "prettier --check 'src/**/*.ts' 'tests/**/*.ts'",
     "typecheck": "tsc --noEmit",
-    "indexer": "tsx src/indexer/index.ts",
+    "indexer": "tsx src/indexer/run.ts",
     "api": "tsx src/api/index.ts"
   },
   "dependencies": {

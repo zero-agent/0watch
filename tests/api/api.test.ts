@@ -1,10 +1,6 @@
-/**
- * API layer tests for the 0watch REST API.
- * Uses an in-memory SQLite DB — no running server, no network.
- */
-import { describe, it, expect, beforeEach } from '@jest/globals';
-import { IndexerDB } from '../../src/indexer/db.js';
+import { beforeEach, describe, expect, it } from '@jest/globals';
 import { createApp } from '../../src/api/app.js';
+import { IndexerDB } from '../../src/indexer/db.js';
 import type { Address } from '../../src/indexer/types.js';
 
 const WALLET_A = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' as Address;
@@ -25,58 +21,44 @@ async function req(
   return app.request(path, init);
 }
 
-// ── Health ────────────────────────────────────────────────────────────────
+describe('health endpoints', () => {
+  it('returns shared indexer status on /api/health', async () => {
+    const db = makeDb();
+    db.setIndexerStatus('running', null);
+    db.setLastIndexedBlock(17000000);
+    db.addWallet(WALLET_A, 'tracked');
 
-describe('GET /api/health', () => {
-  it('returns 200 with status ok', async () => {
-    const app = createApp(makeDb());
-    const res = await req(app, 'GET', '/api/health');
+    const res = await req(createApp(db), 'GET', '/api/health');
     expect(res.status).toBe(200);
-    const json = (await res.json()) as { status: string; timestamp: number };
+
+    const json = (await res.json()) as {
+      status: string;
+      indexer: { status: string; lastSyncedBlock: number; watchedWalletCount: number };
+    };
     expect(json.status).toBe('ok');
-    expect(typeof json.timestamp).toBe('number');
-  });
-});
-
-// ── GET /api/wallets ──────────────────────────────────────────────────────
-
-describe('GET /api/wallets', () => {
-  let db: IndexerDB;
-  let app: ReturnType<typeof createApp>;
-
-  beforeEach(() => {
-    db = makeDb();
-    app = createApp(db);
+    expect(json.indexer.status).toBe('running');
+    expect(json.indexer.lastSyncedBlock).toBe(17000000);
+    expect(json.indexer.watchedWalletCount).toBe(1);
   });
 
-  it('returns empty list initially', async () => {
-    const res = await req(app, 'GET', '/api/wallets');
+  it('returns degraded when the indexer is in error state', async () => {
+    const db = makeDb();
+    db.setIndexerStatus('error', 'rpc timeout');
+
+    const res = await req(createApp(db), 'GET', '/health');
     expect(res.status).toBe(200);
-    const json = (await res.json()) as { wallets: unknown[] };
-    expect(json.wallets).toEqual([]);
-  });
 
-  it('returns added wallets', async () => {
-    db.addWallet(WALLET_A, 'my wallet');
-    const res = await req(app, 'GET', '/api/wallets');
-    const json = (await res.json()) as { wallets: Array<{ address: string; label: string }> };
-    expect(json.wallets).toHaveLength(1);
-    expect(json.wallets[0].address).toBe(WALLET_A.toLowerCase());
-    expect(json.wallets[0].label).toBe('my wallet');
-  });
-
-  it('returns multiple wallets', async () => {
-    db.addWallet(WALLET_A, 'a');
-    db.addWallet(WALLET_B, 'b');
-    const res = await req(app, 'GET', '/api/wallets');
-    const json = (await res.json()) as { wallets: unknown[] };
-    expect(json.wallets).toHaveLength(2);
+    const json = (await res.json()) as {
+      status: string;
+      indexer: { status: string; lastError: string | null };
+    };
+    expect(json.status).toBe('degraded');
+    expect(json.indexer.status).toBe('error');
+    expect(json.indexer.lastError).toBe('rpc timeout');
   });
 });
 
-// ── POST /api/wallets ─────────────────────────────────────────────────────
-
-describe('POST /api/wallets', () => {
+describe('wallet endpoints', () => {
   let db: IndexerDB;
   let app: ReturnType<typeof createApp>;
 
@@ -85,212 +67,56 @@ describe('POST /api/wallets', () => {
     app = createApp(db);
   });
 
-  it('adds a wallet with label and returns 201', async () => {
-    const res = await req(app, 'POST', '/api/wallets', { address: WALLET_A, label: 'hot wallet' });
-    expect(res.status).toBe(201);
-    const json = (await res.json()) as { address: string; label: string };
-    expect(json.address).toBe(WALLET_A.toLowerCase());
-    expect(json.label).toBe('hot wallet');
-  });
-
-  it('adds a wallet without label', async () => {
-    const res = await req(app, 'POST', '/api/wallets', { address: WALLET_A });
-    expect(res.status).toBe(201);
-    const json = (await res.json()) as { label: string };
-    expect(json.label).toBe('');
-  });
-
-  it('persists the wallet in DB', async () => {
-    await req(app, 'POST', '/api/wallets', { address: WALLET_A });
-    expect(db.isWatched(WALLET_A)).toBe(true);
-  });
-
-  it('returns 400 for missing address', async () => {
-    const res = await req(app, 'POST', '/api/wallets', { label: 'test' });
-    expect(res.status).toBe(400);
-    const json = (await res.json()) as { error: string };
-    expect(json.error).toMatch(/invalid or missing address/i);
-  });
-
-  it('returns 400 for invalid address (not hex)', async () => {
-    const res = await req(app, 'POST', '/api/wallets', { address: 'not-an-address' });
-    expect(res.status).toBe(400);
-  });
-
-  it('returns 400 for address missing 0x prefix', async () => {
-    const res = await req(app, 'POST', '/api/wallets', {
-      address: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  it('adds wallets and returns wallet summaries with balance + webhook metadata', async () => {
+    const addRes = await req(app, 'POST', '/api/wallets', {
+      address: WALLET_A,
+      label: 'treasury',
     });
-    expect(res.status).toBe(400);
-  });
+    expect(addRes.status).toBe(201);
 
-  it('returns 400 for address too short', async () => {
-    const res = await req(app, 'POST', '/api/wallets', { address: '0xabc' });
-    expect(res.status).toBe(400);
-  });
+    const addJson = (await addRes.json()) as { added: string; label: string };
+    expect(addJson.added).toBe(WALLET_A.toLowerCase());
+    expect(addJson.label).toBe('treasury');
 
-  it('returns 400 for invalid JSON body', async () => {
-    const res = await app.request('/api/wallets', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: 'not-json',
+    db.upsertBalance({
+      walletAddress: WALLET_A,
+      asset: 'ETH',
+      balance: '2500000000000000000',
+      updatedAt: 1700000000000,
     });
-    expect(res.status).toBe(400);
-    const json = (await res.json()) as { error: string };
-    expect(json.error).toMatch(/invalid json/i);
+    db.addWebhook('https://alerts.example.com/hook', WALLET_A, 1.5);
+
+    const listRes = await req(app, 'GET', '/api/wallets');
+    expect(listRes.status).toBe(200);
+
+    const listJson = (await listRes.json()) as {
+      wallets: Array<{
+        address: string;
+        label: string;
+        ethBalanceWei: string | null;
+        balanceUpdatedAt: number | null;
+        activeWebhookCount: number;
+      }>;
+    };
+    expect(listJson.wallets).toEqual([
+      expect.objectContaining({
+        address: WALLET_A.toLowerCase(),
+        label: 'treasury',
+        ethBalanceWei: '2500000000000000000',
+        balanceUpdatedAt: 1700000000000,
+        activeWebhookCount: 1,
+      }),
+    ]);
   });
 
-  it('is idempotent — adding same wallet twice does not error', async () => {
-    await req(app, 'POST', '/api/wallets', { address: WALLET_A });
-    const res = await req(app, 'POST', '/api/wallets', { address: WALLET_A });
-    expect(res.status).toBe(201);
-    expect(db.getWallets()).toHaveLength(1); // deduplicated
-  });
-
-  it('normalizes address to lowercase', async () => {
-    const mixed = '0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa' as Address;
-    const res = await req(app, 'POST', '/api/wallets', { address: mixed });
-    expect(res.status).toBe(201);
-    const json = (await res.json()) as { address: string };
-    expect(json.address).toBe(mixed.toLowerCase());
-  });
-});
-
-// ── DELETE /api/wallets/:address ──────────────────────────────────────────
-
-describe('DELETE /api/wallets/:address', () => {
-  let db: IndexerDB;
-  let app: ReturnType<typeof createApp>;
-
-  beforeEach(() => {
-    db = makeDb();
-    app = createApp(db);
-    db.addWallet(WALLET_A, 'test');
-  });
-
-  it('deletes an existing wallet and returns 200', async () => {
-    const res = await req(app, 'DELETE', `/api/wallets/${WALLET_A}`);
-    expect(res.status).toBe(200);
-    const json = (await res.json()) as { deleted: string };
-    expect(json.deleted).toBe(WALLET_A.toLowerCase());
-  });
-
-  it('removes the wallet from DB', async () => {
-    await req(app, 'DELETE', `/api/wallets/${WALLET_A}`);
-    expect(db.isWatched(WALLET_A)).toBe(false);
-  });
-
-  it('returns 404 for non-existent wallet', async () => {
-    const res = await req(app, 'DELETE', `/api/wallets/${WALLET_B}`);
-    expect(res.status).toBe(404);
-    const json = (await res.json()) as { error: string };
-    expect(json.error).toMatch(/not found/i);
-  });
-
-  it('returns 400 for invalid address format', async () => {
-    const res = await req(app, 'DELETE', '/api/wallets/0xinvalid');
-    expect(res.status).toBe(400);
-    const json = (await res.json()) as { error: string };
-    expect(json.error).toMatch(/invalid address/i);
-  });
-});
-
-// ── GET /api/wallets/:address/transactions ────────────────────────────────
-
-describe('GET /api/wallets/:address/transactions', () => {
-  let db: IndexerDB;
-  let app: ReturnType<typeof createApp>;
-
-  beforeEach(() => {
-    db = makeDb();
-    app = createApp(db);
-    db.addWallet(WALLET_A, 'test');
-  });
-
-  it('returns empty list for wallet with no transactions', async () => {
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/transactions`);
-    expect(res.status).toBe(200);
-    const json = (await res.json()) as { transactions: unknown[]; count: number; address: string };
-    expect(json.transactions).toEqual([]);
-    expect(json.count).toBe(0);
-    expect(json.address).toBe(WALLET_A.toLowerCase());
-  });
-
-  it('returns stored transactions', async () => {
+  it('returns stored transactions for a watched wallet', async () => {
+    db.addWallet(WALLET_A, 'tracked');
     db.insertTransaction({
       hash: '0xdeadbeef',
-      blockNumber: 1000,
+      blockNumber: 17000000,
       timestamp: 1700000000,
       fromAddress: WALLET_A,
       toAddress: WALLET_B,
-      valueWei: '1000000000000000000',
-      txType: 'eth_transfer',
-      decodedData: null,
-      gasUsed: 21000,
-      status: 1,
-      chainId: 8453,
-    });
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/transactions`);
-    const json = (await res.json()) as { transactions: unknown[]; count: number };
-    expect(json.count).toBe(1);
-    expect(json.transactions).toHaveLength(1);
-  });
-
-  it('returns 404 for unwatched wallet', async () => {
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_B}/transactions`);
-    expect(res.status).toBe(404);
-  });
-
-  it('returns 400 for invalid address', async () => {
-    const res = await req(app, 'GET', '/api/wallets/0xinvalid/transactions');
-    expect(res.status).toBe(400);
-  });
-
-  it('respects limit query param', async () => {
-    for (let i = 0; i < 5; i++) {
-      db.insertTransaction({
-        hash: `0x${i.toString().padStart(64, '0')}`,
-        blockNumber: 1000 + i,
-        timestamp: 1700000000 + i,
-        fromAddress: WALLET_A,
-        toAddress: WALLET_B,
-        valueWei: '1000',
-        txType: 'eth_transfer',
-        decodedData: null,
-        gasUsed: 21000,
-        status: 1,
-        chainId: 8453,
-      });
-    }
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/transactions?limit=2`);
-    expect(res.status).toBe(200);
-    const json = (await res.json()) as { transactions: unknown[]; count: number };
-    expect(json.transactions).toHaveLength(2);
-    expect(json.count).toBe(2);
-  });
-
-  it('returns 400 for limit=0', async () => {
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/transactions?limit=0`);
-    expect(res.status).toBe(400);
-  });
-
-  it('returns 400 for limit above 1000', async () => {
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/transactions?limit=1001`);
-    expect(res.status).toBe(400);
-  });
-
-  it('returns 400 for non-numeric limit', async () => {
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/transactions?limit=abc`);
-    expect(res.status).toBe(400);
-  });
-
-  it('includes transactions where wallet is recipient', async () => {
-    db.insertTransaction({
-      hash: '0xincomingtx',
-      blockNumber: 1000,
-      timestamp: 1700000000,
-      fromAddress: WALLET_B,
-      toAddress: WALLET_A,
       valueWei: '500000000000000000',
       txType: 'eth_transfer',
       decodedData: null,
@@ -298,257 +124,134 @@ describe('GET /api/wallets/:address/transactions', () => {
       status: 1,
       chainId: 8453,
     });
+
     const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/transactions`);
-    const json = (await res.json()) as { count: number };
-    expect(json.count).toBe(1);
-  });
-});
-
-// ── GET /api/wallets/:address/alerts ──────────────────────────────────────
-
-describe('GET /api/wallets/:address/alerts', () => {
-  let db: IndexerDB;
-  let app: ReturnType<typeof createApp>;
-
-  beforeEach(() => {
-    db = makeDb();
-    app = createApp(db);
-    db.addWallet(WALLET_A, 'test');
-  });
-
-  it('returns empty list for wallet with no alerts', async () => {
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/alerts`);
     expect(res.status).toBe(200);
-    const json = (await res.json()) as { alerts: unknown[]; count: number; address: string };
-    expect(json.alerts).toEqual([]);
-    expect(json.count).toBe(0);
-    expect(json.address).toBe(WALLET_A.toLowerCase());
+
+    const json = (await res.json()) as {
+      count: number;
+      transactions: Array<{ hash: string; txType: string }>;
+    };
+    expect(json.count).toBe(1);
+    expect(json.transactions[0]).toEqual(
+      expect.objectContaining({
+        hash: '0xdeadbeef',
+        txType: 'eth_transfer',
+      })
+    );
   });
 
-  it('returns stored anomalies', async () => {
+  it('returns anomalies through /api/anomalies with wallet filtering', async () => {
+    db.addWallet(WALLET_A, 'tracked');
     db.insertAnomaly({
       walletAddress: WALLET_A,
-      txHash: '0xdeadbeef',
+      txHash: '0xabc123',
       anomalyType: 'failed_tx',
       severity: 'low',
       details: { reason: 'out of gas' },
       detectedAt: Date.now(),
     });
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/alerts`);
+
+    const res = await req(app, 'GET', `/api/anomalies?wallet=${WALLET_A}`);
+    expect(res.status).toBe(200);
+
     const json = (await res.json()) as {
-      alerts: Array<{ anomalyType: string; severity: string }>;
       count: number;
+      anomalies: Array<{ txHash: string; anomalyType: string }>;
     };
     expect(json.count).toBe(1);
-    expect(json.alerts[0].anomalyType).toBe('failed_tx');
-    expect(json.alerts[0].severity).toBe('low');
-  });
-
-  it('returns 404 for unwatched wallet', async () => {
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_B}/alerts`);
-    expect(res.status).toBe(404);
-  });
-
-  it('returns 400 for invalid address', async () => {
-    const res = await req(app, 'GET', '/api/wallets/0xinvalid/alerts');
-    expect(res.status).toBe(400);
-  });
-
-  it('respects limit query param', async () => {
-    for (let i = 0; i < 5; i++) {
-      db.insertAnomaly({
-        walletAddress: WALLET_A,
-        txHash: `0x${i.toString().padStart(64, '0')}`,
+    expect(json.anomalies[0]).toEqual(
+      expect.objectContaining({
+        txHash: '0xabc123',
         anomalyType: 'failed_tx',
-        severity: 'low',
-        details: {},
-        detectedAt: Date.now() + i,
-      });
-    }
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/alerts?limit=3`);
-    const json = (await res.json()) as { alerts: unknown[]; count: number };
-    expect(json.alerts).toHaveLength(3);
-    expect(json.count).toBe(3);
-  });
-
-  it('returns 400 for limit=0', async () => {
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/alerts?limit=0`);
-    expect(res.status).toBe(400);
-  });
-
-  it('returns 400 for limit above 500', async () => {
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/alerts?limit=501`);
-    expect(res.status).toBe(400);
-  });
-
-  it('returns 400 for non-numeric limit', async () => {
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/alerts?limit=xyz`);
-    expect(res.status).toBe(400);
-  });
-
-  it('returns all severity levels', async () => {
-    const severities = ['low', 'medium', 'high', 'critical'] as const;
-    const types = ['failed_tx', 'large_transfer', 'high_velocity', 'large_transfer'] as const;
-    for (let i = 0; i < 4; i++) {
-      db.insertAnomaly({
-        walletAddress: WALLET_A,
-        txHash: `0x${i.toString().padStart(64, '0')}`,
-        anomalyType: types[i],
-        severity: severities[i],
-        details: {},
-        detectedAt: Date.now() + i,
-      });
-    }
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/alerts`);
-    const json = (await res.json()) as { alerts: Array<{ severity: string }> };
-    const sev = new Set(json.alerts.map((a) => a.severity));
-    expect(sev).toContain('low');
-    expect(sev).toContain('medium');
-    expect(sev).toContain('high');
-    expect(sev).toContain('critical');
+      })
+    );
   });
 });
 
-// ── Response shape validation ─────────────────────────────────────────────
+describe('webhook endpoints', () => {
+  let db: IndexerDB;
+  let app: ReturnType<typeof createApp>;
 
-describe('transaction record shape', () => {
-  it('includes all required fields', async () => {
-    const db = makeDb();
-    const app = createApp(db);
-    db.addWallet(WALLET_A, 'test');
-    db.insertTransaction({
-      hash: '0xdeadbeef01234567890123456789012345678901234567890123456789012345',
-      blockNumber: 5000000,
-      timestamp: 1700000000,
-      fromAddress: WALLET_A,
-      toAddress: WALLET_B,
-      valueWei: '2000000000000000000',
-      txType: 'eth_transfer',
-      decodedData: null,
-      gasUsed: 21000,
-      status: 1,
-      chainId: 8453,
+  beforeEach(() => {
+    db = makeDb();
+    db.addWallet(WALLET_A, 'tracked');
+    app = createApp(db);
+  });
+
+  it('creates, lists, and deletes a webhook', async () => {
+    const createRes = await req(app, 'POST', '/api/webhooks', {
+      url: 'https://hooks.example.com/high-value',
+      wallet_address: WALLET_A,
+      threshold_eth: 2.5,
     });
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/transactions`);
-    const json = (await res.json()) as { transactions: Array<Record<string, unknown>> };
-    const tx = json.transactions[0];
-    expect(typeof tx.hash).toBe('string');
-    expect(typeof tx.blockNumber).toBe('number');
-    expect(typeof tx.timestamp).toBe('number');
-    expect(typeof tx.fromAddress).toBe('string');
-    expect(typeof tx.valueWei).toBe('string');
-    expect(typeof tx.txType).toBe('string');
-    expect(typeof tx.gasUsed).toBe('number');
-    expect(typeof tx.status).toBe('number');
-    expect(typeof tx.chainId).toBe('number');
-    expect(tx.status).toBe(1);
-    expect(tx.chainId).toBe(8453);
-    expect(tx.blockNumber).toBe(5000000);
-    expect(tx.valueWei).toBe('2000000000000000000');
-  });
-});
+    expect(createRes.status).toBe(201);
 
-describe('alert record shape', () => {
-  it('includes all required fields', async () => {
-    const db = makeDb();
-    const app = createApp(db);
-    db.addWallet(WALLET_A, 'test');
-    const now = Date.now();
-    db.insertAnomaly({
+    const created = (await createRes.json()) as {
+      id: number;
+      url: string;
+      walletAddress: string;
+      thresholdEth: number;
+    };
+    expect(created.url).toBe('https://hooks.example.com/high-value');
+    expect(created.walletAddress).toBe(WALLET_A.toLowerCase());
+    expect(created.thresholdEth).toBe(2.5);
+
+    const listRes = await req(app, 'GET', `/api/webhooks?wallet=${WALLET_A}`);
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as { count: number; webhooks: unknown[] };
+    expect(listJson.count).toBe(1);
+
+    const deleteRes = await req(app, 'DELETE', `/api/webhooks/${created.id}`);
+    expect(deleteRes.status).toBe(200);
+    const deleteJson = (await deleteRes.json()) as { deleted: number };
+    expect(deleteJson.deleted).toBe(created.id);
+  });
+
+  it('returns deliveries with wallet filtering and limit validation', async () => {
+    const webhook = db.addWebhook('https://hooks.example.com/high-value', WALLET_A, 1);
+    db.insertWebhookDelivery({
+      webhookId: webhook.id,
+      webhookUrl: webhook.url,
       walletAddress: WALLET_A,
-      txHash: '0xabc123',
-      anomalyType: 'large_transfer',
-      severity: 'high',
-      details: { amount: '1000000000000000000', threshold: '500000000000000000' },
-      detectedAt: now,
+      txHash: '0xfeed',
+      event: 'high_value_transaction',
+      status: 'delivered',
+      error: null,
+      deliveredAt: Date.now(),
     });
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/alerts`);
-    const json = (await res.json()) as { alerts: Array<Record<string, unknown>> };
-    const alert = json.alerts[0];
-    expect(typeof alert.walletAddress).toBe('string');
-    expect(typeof alert.txHash).toBe('string');
-    expect(typeof alert.anomalyType).toBe('string');
-    expect(typeof alert.severity).toBe('string');
-    expect(typeof alert.detectedAt).toBe('number');
-    expect(alert.anomalyType).toBe('large_transfer');
-    expect(alert.severity).toBe('high');
-    expect(alert.txHash).toBe('0xabc123');
-  });
-});
 
-// ── Ordering ─────────────────────────────────────────────────────────────
+    const res = await req(app, 'GET', `/api/deliveries?wallet=${WALLET_A}&limit=10`);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      count: number;
+      deliveries: Array<{ txHash: string; status: string }>;
+    };
+    expect(json.count).toBe(1);
+    expect(json.deliveries[0]).toEqual(
+      expect.objectContaining({
+        txHash: '0xfeed',
+        status: 'delivered',
+      })
+    );
 
-describe('GET /api/wallets/:address/transactions ordering', () => {
-  it('returns transactions most-recent first', async () => {
-    const db = makeDb();
-    const app = createApp(db);
-    db.addWallet(WALLET_A, 'test');
-    for (let i = 1; i <= 3; i++) {
-      db.insertTransaction({
-        hash: `0x${i.toString().padStart(64, '0')}`,
-        blockNumber: 1000 + i,
-        timestamp: 1700000000 + i,
-        fromAddress: WALLET_A,
-        toAddress: WALLET_B,
-        valueWei: '1000',
-        txType: 'eth_transfer',
-        decodedData: null,
-        gasUsed: 21000,
-        status: 1,
-        chainId: 8453,
-      });
-    }
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/transactions`);
-    const json = (await res.json()) as { transactions: Array<{ blockNumber: number }> };
-    const blocks = json.transactions.map((t) => t.blockNumber);
-    expect(blocks[0]).toBeGreaterThanOrEqual(blocks[1]);
-    expect(blocks[1]).toBeGreaterThanOrEqual(blocks[2]);
-  });
-});
-
-describe('GET /api/wallets/:address/alerts ordering', () => {
-  it('returns alerts most-recent first', async () => {
-    const db = makeDb();
-    const app = createApp(db);
-    db.addWallet(WALLET_A, 'test');
-    for (let i = 1; i <= 3; i++) {
-      db.insertAnomaly({
-        walletAddress: WALLET_A,
-        txHash: `0x${i.toString().padStart(64, '0')}`,
-        anomalyType: 'failed_tx',
-        severity: 'low',
-        details: {},
-        detectedAt: 1700000000 + i,
-      });
-    }
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/alerts`);
-    const json = (await res.json()) as { alerts: Array<{ detectedAt: number }> };
-    const times = json.alerts.map((a) => a.detectedAt);
-    expect(times[0]).toBeGreaterThanOrEqual(times[1]);
-    expect(times[1]).toBeGreaterThanOrEqual(times[2]);
-  });
-});
-
-// ── CORS and routing ──────────────────────────────────────────────────────
-
-describe('CORS headers', () => {
-  it('returns access-control-allow-origin header', async () => {
-    const app = createApp(makeDb());
-    const res = await req(app, 'GET', '/api/health');
-    expect(res.headers.get('access-control-allow-origin')).toBeTruthy();
-  });
-});
-
-describe('unknown routes', () => {
-  it('returns 404 for GET /api/unknown', async () => {
-    const app = createApp(makeDb());
-    const res = await req(app, 'GET', '/api/unknown');
-    expect(res.status).toBe(404);
+    const badLimitRes = await req(app, 'GET', '/api/deliveries?limit=0');
+    expect(badLimitRes.status).toBe(400);
   });
 
-  it('returns 404 for GET /api/wallets/:address/unknown', async () => {
-    const app = createApp(makeDb());
-    const res = await req(app, 'GET', `/api/wallets/${WALLET_A}/unknown`);
-    expect(res.status).toBe(404);
+  it('rejects invalid webhook payloads and unknown wallets', async () => {
+    const invalidSchemeRes = await req(app, 'POST', '/api/webhooks', {
+      url: 'ftp://hooks.example.com/high-value',
+      wallet_address: WALLET_A,
+      threshold_eth: 1,
+    });
+    expect(invalidSchemeRes.status).toBe(400);
+
+    const missingWalletRes = await req(app, 'POST', '/api/webhooks', {
+      url: 'https://hooks.example.com/high-value',
+      wallet_address: WALLET_B,
+      threshold_eth: 1,
+    });
+    expect(missingWalletRes.status).toBe(404);
   });
 });

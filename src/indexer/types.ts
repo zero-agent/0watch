@@ -69,6 +69,26 @@ export interface BalanceRecord {
   updatedAt: number;
 }
 
+export interface WebhookRecord {
+  id: number;
+  url: string;
+  walletAddress: Address;
+  thresholdEth: number;
+  createdAt: number;
+}
+
+export interface WebhookDeliveryRecord {
+  id: number;
+  webhookId: number;
+  webhookUrl: string;
+  walletAddress: Address;
+  txHash: string;
+  event: string;
+  status: 'delivered' | 'failed';
+  error: string | null;
+  deliveredAt: number;
+}
+
 export interface IndexerConfig {
   chainId: number;
   rpcUrl: string;

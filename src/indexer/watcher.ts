@@ -4,6 +4,8 @@ import type { Address, TransactionRecord, IndexerConfig } from './types.js';
 import { decodeTransaction } from './decoder.js';
 import { detectAnomalies } from './anomaly.js';
 import { IndexerDB } from './db.js';
+import { WebhookNotifier } from './notifier.js';
+import { createLogger } from '../shared/logger.js';
 
 const CHAIN_MAP: Record<number, Parameters<typeof createPublicClient>[0]['chain']> = {
   8453: base,
@@ -11,16 +13,26 @@ const CHAIN_MAP: Record<number, Parameters<typeof createPublicClient>[0]['chain'
 
 export type ViemPublicClient = ReturnType<typeof createPublicClient>;
 
+const logger = createLogger('0watch-indexer');
+
 export class BlockWatcher {
   private client: ViemPublicClient;
   private db: IndexerDB;
   private config: IndexerConfig;
+  private notifier: WebhookNotifier;
   private running = false;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private activePoll: Promise<void> | null = null;
 
-  constructor(config: IndexerConfig, db: IndexerDB, client?: ViemPublicClient) {
+  constructor(
+    config: IndexerConfig,
+    db: IndexerDB,
+    client?: ViemPublicClient,
+    notifier?: WebhookNotifier
+  ) {
     this.config = config;
     this.db = db;
+    this.notifier = notifier ?? new WebhookNotifier(db);
     if (client) {
       this.client = client;
     } else {
@@ -40,31 +52,35 @@ export class BlockWatcher {
   start(): void {
     if (this.running) return;
     this.running = true;
-    void this.poll();
+    this.activePoll = this.poll();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     this.running = false;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    await this.activePoll;
   }
 
   private schedule(): void {
     if (!this.running) return;
     this.pollTimer = setTimeout(() => {
-      void this.poll();
+      this.activePoll = this.poll();
     }, this.config.pollIntervalMs);
   }
 
   private async poll(): Promise<void> {
     try {
+      this.db.touchIndexerHeartbeat();
       await this.indexNewBlocks();
     } catch (err) {
-      console.error('[watcher] poll error:', err);
+      this.db.setIndexerStatus('error', err instanceof Error ? err.message : String(err));
+      logger.error('poll error', { error: err });
     } finally {
       this.schedule();
+      this.activePoll = null;
     }
   }
 
@@ -78,23 +94,27 @@ export class BlockWatcher {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('429') || msg.toLowerCase().includes('rate limit')) {
-        console.warn('[watcher] RPC rate limited, backing off');
+        logger.warn('rpc rate limited, backing off');
       } else {
-        console.error('[watcher] failed to get block number:', err);
+        logger.error('failed to get block number', { error: err });
       }
+      this.db.setIndexerStatus('running', msg);
       return;
     }
 
     const lastIndexed = this.db.getLastIndexedBlock();
-
     if (latestBlock <= BigInt(lastIndexed)) return;
 
     const fromBlock = lastIndexed === 0 ? latestBlock : BigInt(lastIndexed + 1);
     const toBlock = latestBlock;
 
-    console.log(`[watcher] indexing blocks ${fromBlock}–${toBlock} (${wallets.length} wallets)`);
+    logger.info('indexing blocks', {
+      fromBlock: Number(fromBlock),
+      toBlock: Number(toBlock),
+      watchedWalletCount: wallets.length,
+    });
 
-    const watchedAddresses = new Set(wallets.map((w) => w.address.toLowerCase()));
+    const watchedAddresses = new Set(wallets.map((wallet) => wallet.address.toLowerCase()));
 
     let lastSuccessfulBlock = lastIndexed;
     for (let blockNum = fromBlock; blockNum <= toBlock; blockNum++) {
@@ -102,8 +122,11 @@ export class BlockWatcher {
         await this.processBlock(blockNum, watchedAddresses);
         lastSuccessfulBlock = Number(blockNum);
       } catch (err) {
-        console.error(`[watcher] failed to process block ${blockNum}:`, err);
-        // Save progress up to the last successful block and stop this sweep
+        this.db.setIndexerStatus(
+          'error',
+          `failed to process block ${blockNum}: ${err instanceof Error ? err.message : String(err)}`
+        );
+        logger.error('failed to process block', { blockNumber: Number(blockNum), error: err });
         if (lastSuccessfulBlock > lastIndexed) {
           this.db.setLastIndexedBlock(lastSuccessfulBlock);
         }
@@ -112,6 +135,7 @@ export class BlockWatcher {
     }
 
     this.db.setLastIndexedBlock(Number(toBlock));
+    this.db.setIndexerStatus('running', null);
   }
 
   private async processBlock(blockNumber: bigint, watchedAddresses: Set<string>): Promise<void> {
@@ -161,15 +185,14 @@ export class BlockWatcher {
         };
 
         this.db.insertTransaction(tx);
+        await this.notifier.notifyTransaction(tx);
         processedCount++;
 
-        // Run anomaly detection for watched wallets
         for (const walletAddr of [rawTx.from, rawTx.to].filter(Boolean) as string[]) {
           if (!watchedAddresses.has(walletAddr.toLowerCase())) continue;
           const address = walletAddr as Address;
 
           try {
-            // Fetch and cache current balance
             const balanceWei = await this.client.getBalance({ address });
             this.db.upsertBalance({
               walletAddress: address,
@@ -191,31 +214,38 @@ export class BlockWatcher {
 
             for (const anomaly of anomalies) {
               const id = this.db.insertAnomaly(anomaly);
-              console.warn(
-                `[anomaly] ${anomaly.severity.toUpperCase()} ${anomaly.anomalyType} ` +
-                  `on ${address} tx=${tx.hash.slice(0, 10)}... (id=${id})`
-              );
+              logger.warn('anomaly detected', {
+                anomalyId: id,
+                severity: anomaly.severity,
+                anomalyType: anomaly.anomalyType,
+                address,
+                txHash: tx.hash,
+              });
             }
           } catch (anomalyErr) {
-            console.error(
-              `[watcher] anomaly detection failed for ${address} tx=${rawTx.hash.slice(0, 10)}...:`,
-              anomalyErr
-            );
+            logger.error('anomaly detection failed', {
+              address,
+              txHash: rawTx.hash,
+              error: anomalyErr,
+            });
           }
         }
       } catch (txErr) {
-        console.error(
-          `[watcher] failed to process tx ${rawTx.hash.slice(0, 10)}... in block ${blockNumber}:`,
-          txErr
-        );
-        // Continue to next transaction
+        logger.error('failed to process transaction', {
+          blockNumber: Number(blockNumber),
+          txHash: rawTx.hash,
+          error: txErr,
+        });
       }
     }
 
-    console.log(
-      `[watcher] block ${blockNumber}: ` +
-        `processed ${processedCount}/${relevantTxs.length} relevant tx(s) ` +
-        `(${formatEther(block.transactions.reduce((s, t) => s + (typeof t === 'object' ? t.value : 0n), 0n))} ETH total in block)`
-    );
+    logger.info('block processed', {
+      blockNumber: Number(blockNumber),
+      processedCount,
+      relevantTransactionCount: relevantTxs.length,
+      totalValueEth: formatEther(
+        block.transactions.reduce((sum, tx) => sum + (typeof tx === 'object' ? tx.value : 0n), 0n)
+      ),
+    });
   }
 }
